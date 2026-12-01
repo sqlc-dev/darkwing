@@ -568,6 +568,7 @@ func expr(e ast.Expr) map[string]any {
 		base["export_state"] = x.ExportState
 		base["arguments"] = functionArguments(x.Arguments)
 		base["qualified_name"] = map[string]any{"path": qualifiedPath(x.Catalog, x.Schema, x.Qualification, x.FunctionName)}
+		base["is_legacy_function_call"] = false // set only when deserializing pre-2.0 plans
 		locate(base, x.Span)
 	case *ast.OperatorExpression:
 		base["class"] = "OPERATOR"
@@ -700,6 +701,7 @@ func expr(e ast.Expr) map[string]any {
 		base["arg_orders"] = orderList(x.ArgOrders)
 		base["arguments"] = functionArguments(x.Arguments)
 		base["qualified_name"] = map[string]any{"path": qualifiedPath(x.Catalog, x.Schema, x.Qualification, x.FunctionName)}
+		base["is_legacy_function_call"] = false // set only when deserializing pre-2.0 plans
 		locate(base, x.Span)
 	default:
 		panic(fmt.Sprintf("serialize: unknown expression %T", e))

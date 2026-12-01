@@ -1152,9 +1152,15 @@ func decimalValueString(digits string, scale int) string {
 // x AT TIME ZONE tz  ->  timezone(tz, x)
 func (tc *transformContext) transformAtTimeZone(n tnode) ast.Expr {
 	expr := tc.transformUnary(n.child(0))
-	for _, tail := range n.child(1).repeat() {
+	tails := n.child(1).repeat()
+	for i, tail := range tails {
 		rhs := tc.transformUnary(tail.child(1))
-		expr = fnCall(ast.Span{Start: n.span().Start, End: tail.span().End}, "timezone", rhs, expr)
+		// only the outermost call of the fold carries a location
+		sp := invalidSpan
+		if i == len(tails)-1 {
+			sp = ast.Span{Start: n.span().Start, End: tail.span().End}
+		}
+		expr = fnCall(sp, "timezone", rhs, expr)
 	}
 	return expr
 }

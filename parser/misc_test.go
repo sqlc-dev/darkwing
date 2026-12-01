@@ -313,7 +313,7 @@ func TestExtensionStatementShapes(t *testing.T) {
 func TestShowExternalResources(t *testing.T) {
 	cases := []struct {
 		sql, fn string
-		args   []string
+		args    []string
 	}{
 		{"SHOW EXTERNAL RESOURCES", "duckdb_external_resources", nil},
 		{"SHOW ALL EXTERNAL RESOURCES WITH TYPE Aws.Bucket", "duckdb_external_resources", []string{"discover", "type"}},

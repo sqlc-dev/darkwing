@@ -86,7 +86,6 @@ func TestStatementErrorsV2(t *testing.T) {
 		// transform_describe.cpp
 		{"SUMMARIZE", "Expected table name with SUMMARIZE"},
 		{"SHOW ''", "Expected a table name, but got an empty string"},
-		{"SHOW TABLES FROM a.b.c", `Expected "SHOW TABLES FROM database", "SHOW TABLES FROM schema", or "SHOW TABLES FROM database.schema"`},
 		// TransformMacroDefinition (Identifier formatting is quoted)
 		{"CREATE MACRO m(a, A) AS a", `Duplicate parameter "A" in macro definition`},
 	}

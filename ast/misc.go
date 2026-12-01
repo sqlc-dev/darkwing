@@ -105,6 +105,10 @@ type UseStatement struct {
 	stmtBase
 	Catalog string `json:"catalog,omitempty"`
 	Name    string `json:"name"`
+	// Path is the full target when it is deeper than catalog.schema
+	// (USE db.parent.child, a nested schema); Catalog and Name then hold
+	// its first and last components.
+	Path []string `json:"path,omitempty"`
 }
 
 func (s *UseStatement) Children() []Node { return nil }
@@ -389,23 +393,22 @@ const (
 	ExternalResourceCreate   ExternalResourceOperation = "CREATE"
 	ExternalResourceRegister ExternalResourceOperation = "REGISTER"
 	ExternalResourceDestroy  ExternalResourceOperation = "DESTROY"
-	ExternalResourceShow     ExternalResourceOperation = "SHOW"
 )
 
-// ExternalResourceStatement is CREATE/REGISTER/DESTROY EXTERNAL RESOURCE
-// and SHOW [ALL] EXTERNAL RESOURCES. Port of ExternalResourceStatement.
+// ExternalResourceStatement is CREATE/REGISTER/DESTROY EXTERNAL RESOURCE.
+// Port of ExternalResourceStatement. (SHOW [ALL] EXTERNAL RESOURCES is a
+// query over duckdb_external_resources() since v2.0.1.)
 type ExternalResourceStatement struct {
 	stmtBase
 	Operation ExternalResourceOperation `json:"operation"`
-	// Type is the resource type string literal of CREATE/REGISTER.
+	// Type is the resource type of CREATE/REGISTER: a string literal as
+	// written, or a bare (dotted) name folded to lowercase.
 	Type string `json:"type,omitempty"`
 	Name string `json:"name,omitempty"`
 	// Handle is the REGISTER ... FROM expression.
-	Handle  Expr            `json:"handle,omitempty"`
-	Options []GenericOption `json:"options,omitempty"`
-	// All is SHOW ALL EXTERNAL RESOURCES.
-	All         bool         `json:"all,omitempty"`
-	NamedParams []NamedParam `json:"named_param_map,omitempty"`
+	Handle      Expr            `json:"handle,omitempty"`
+	Options     []GenericOption `json:"options,omitempty"`
+	NamedParams []NamedParam    `json:"named_param_map,omitempty"`
 }
 
 func (s *ExternalResourceStatement) Children() []Node {
@@ -438,7 +441,11 @@ type CommentOnStatement struct {
 	Catalog string        `json:"catalog,omitempty"`
 	Schema  string        `json:"schema,omitempty"`
 	Name    string        `json:"name"`
-	Column  string        `json:"column,omitempty"`
+	// Qualification is the full path when it is deeper than
+	// catalog.schema.name (nested schemas); Catalog and Schema then hold
+	// QualifiedName::Catalog()/Schema() of it.
+	Qualification []string `json:"qualification,omitempty"`
+	Column        string   `json:"column,omitempty"`
 	// Value is the comment constant: a string or NULL.
 	Value Expr `json:"value"`
 }

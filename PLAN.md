@@ -418,7 +418,10 @@ darkwing/
    backtracking), race-clean parallel corpus run.
 7. **Pin advance to v2.0.0 final** — re-vendor grammar, re-derive corpus
    expectations, review diffs; this rehearses the § Regeneration workflow
-   that every later DuckDB release will use.
+   that every later DuckDB release will use. Exercised again for v2.0.1
+   (2026-12): `.` lexes as an operator unless a digit follows, dotted
+   names, arrow/JSON operator chains, CREATE INDEX CONCURRENTLY, scoped
+   SET/RESET TIME ZONE, nested qualified names and SHOW EXTERNAL RESOURCES.
 8. **sqlc integration** (in the sqlc repo, separate effort) — new
    `internal/engine/duckdb`: catalog defaults, `convert.go` (darkwing AST →
    `sql/ast`), `reserved.go` from darkwing's keyword table, parameter

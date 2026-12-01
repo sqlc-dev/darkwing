@@ -5,6 +5,7 @@
 package parser
 
 import (
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -195,17 +196,23 @@ func dmlQueryNode(stmt ast.Stmt) ast.QueryNode {
 // SelectSetOpChain <- IntersectChain SelectSetOpChainTail*
 func (tc *transformContext) transformSetOpChain(n tnode) ast.QueryNode {
 	node := tc.transformIntersectChain(n.child(0))
+	// the chain only extends the n-ary nodes it builds itself: an operand
+	// that already is a set operation was written in parentheses and
+	// resolves its own result type first (TransformSelectSetOpChain)
+	chainNode := false
 	for _, tail := range n.child(1).repeat() {
 		// SelectSetOpChainTail <- SetopClause IntersectChain
 		clause := tail.child(0)
 		right := tc.transformIntersectChain(tail.child(1))
-		node = tc.buildSetOp(node, right, clause)
+		node = tc.buildSetOp(node, right, clause, chainNode)
+		chainNode = true
 	}
 	return node
 }
 
 // SetopClause <- SetopType DistinctOrAll? ByName?
-func (tc *transformContext) buildSetOp(left, right ast.QueryNode, clause tnode) ast.QueryNode {
+// extend allows folding into left, a set operation this chain built.
+func (tc *transformContext) buildSetOp(left, right ast.QueryNode, clause tnode, extend bool) ast.QueryNode {
 	_, kind := clause.child(0).sole().choice()
 	setopType := ast.SetOpUnion
 	if kind.name() == "SetopExcept" {
@@ -223,10 +230,9 @@ func (tc *transformContext) buildSetOp(left, right ast.QueryNode, clause tnode) 
 		setopType = ast.SetOpUnionByName
 	}
 	// same-kind UNION chains flatten into one n-ary node (never EXCEPT
-	// or INTERSECT, and never across modifiers)
-	if setopType == ast.SetOpUnion || setopType == ast.SetOpUnionByName {
-		if ls, ok := left.(*ast.SetOperationNode); ok && ls.SetOpType == setopType &&
-			ls.SetOpAll == all && len(ls.Modifiers) == 0 && len(ls.CTEs.Entries) == 0 {
+	// or INTERSECT, and never into a parenthesized operand)
+	if extend && (setopType == ast.SetOpUnion || setopType == ast.SetOpUnionByName) {
+		if ls, ok := left.(*ast.SetOperationNode); ok && ls.SetOpType == setopType && ls.SetOpAll == all {
 			ls.Inputs = append(ls.Inputs, right)
 			ls.SetSpan(ast.Span{Start: ls.Pos(), End: right.End()})
 			return ls
@@ -775,12 +781,20 @@ var specialShowNames = map[string]bool{
 	"variables": true,
 }
 
-// DescribeStatement <- ShowTables / ShowDeprecatedSelect / DescribeSelect /
-// ShowAllTables / ShowByName / DescribeByName
+// DescribeStatement <- ShowExternalResourceTypes / ShowExternalResources /
+// ShowTables / ShowDeprecatedSelect / DescribeSelect / ShowAllTables /
+// ShowByName / DescribeByName
 // Port of transformer/transform_describe.cpp. All SHOW/DESCRIBE
 // desugaring uses synthesized (location-free) nodes, mirroring upstream.
 func (tc *transformContext) transformDescribe(n tnode) ast.QueryNode {
 	_, alt := n.sole().choice()
+	switch alt.name() {
+	case "ShowExternalResources":
+		return tc.transformShowExternalResources(alt)
+	case "ShowExternalResourceTypes":
+		// ShowRule 'EXTERNAL' 'RESOURCE' 'TYPES'
+		return tableFunctionSelect("duckdb_external_resource_types", nil)
+	}
 	ref := &ast.ShowRef{}
 	ref.SetSpan(invalidSpan)
 	switch alt.name() {
@@ -804,20 +818,45 @@ func (tc *transformContext) transformDescribe(n tnode) ast.QueryNode {
 		tc.buildDescribeByName(ref, alt.child(1))
 	case "ShowTables":
 		// ShowOrDescribe 'TABLES' 'FROM' QualifiedName
+		// The whole (possibly nested) name is the qualification of an
+		// empty table name: QualifiedName(qualified_name.Path(), "").
 		ref.ShowType = ast.ShowTypeShowFrom
-		cat, schema, name := tc.transformQualifiedNameParts(alt.child(3))
-		if cat != "" {
-			raise("Expected \"SHOW TABLES FROM database\", \"SHOW TABLES FROM schema\", or " +
-				"\"SHOW TABLES FROM database.schema\"")
-		}
-		if schema == "" {
-			ref.SchemaName = name
-		} else {
-			ref.CatalogName, ref.SchemaName = schema, name
-		}
+		quals, name := tc.transformQualifiedNamePath(alt.child(3))
+		qn := newQualifiedName(append(quals, name))
+		ref.CatalogName, ref.SchemaName, ref.Qualification = qn.catalog, qn.schema, qn.path
 	default:
 		shapeError(alt, "unknown describe statement")
 	}
+	return starSelect(ref, invalidSpan)
+}
+
+// ShowExternalResources <- ShowRule 'ALL'? 'EXTERNAL' 'RESOURCES' ShowExternalResourcesType?
+// ShowExternalResourcesType <- 'WITH' 'TYPE' ExternalResourceType
+// SHOW [ALL] EXTERNAL RESOURCES [WITH TYPE t] is the query
+// SELECT * FROM duckdb_external_resources(discover := true, type := t)
+// (TransformShowExternalResources), so it works as a subquery too.
+func (tc *transformContext) transformShowExternalResources(n tnode) ast.QueryNode {
+	var args []ast.FunctionArgument
+	named := func(name string, value ast.Expr) {
+		value.SetAlias(name)
+		args = append(args, ast.FunctionArgument{Name: name, Expr: value})
+	}
+	if _, ok := n.child(1).opt(); ok {
+		named("discover", boolConst(invalidSpan, true))
+	}
+	if typ, ok := n.child(4).opt(); ok {
+		named("type", stringConst(invalidSpan, externalResourceType(typ.child(2))))
+	}
+	return tableFunctionSelect("duckdb_external_resources", args)
+}
+
+// tableFunctionSelect builds SELECT * FROM name(args), every node
+// location-free.
+func tableFunctionSelect(name string, args []ast.FunctionArgument) ast.QueryNode {
+	fn := &ast.FunctionExpression{FunctionName: name, Arguments: args}
+	fn.SetSpan(invalidSpan)
+	ref := &ast.TableFunctionRef{Function: fn}
+	ref.SetSpan(invalidSpan)
 	return starSelect(ref, invalidSpan)
 }
 
@@ -987,12 +1026,29 @@ func (tc *transformContext) transformSampleClause(n tnode) *ast.SampleOptions {
 	return s
 }
 
+// parseSeed ports TransformSampleSeed: the literal is cast to idx_t
+// (Value::GetValue<idx_t>), and since v2.0.1 a seed that does not fit a
+// signed 64-bit integer is a ParserException (it would otherwise read as
+// "no seed"). A literal the cast rejects fails post-parse upstream (a
+// conversion error), so darkwing accepts it with no seed.
 func parseSeed(text string) int64 {
-	v, err := strconv.ParseInt(text, 10, 64)
-	if err != nil {
-		raise("invalid sample seed")
+	digits := strings.ReplaceAll(text, "_", "")
+	if u, err := strconv.ParseUint(digits, 10, 64); err == nil {
+		if u > math.MaxInt64 {
+			raise("REPEATABLE seed %d is out of range, the maximum is %d", u, int64(math.MaxInt64))
+		}
+		return int64(u)
 	}
-	return v
+	if f, err := strconv.ParseFloat(digits, 64); err == nil {
+		r := math.Round(f)
+		if r >= 0 && r <= math.MaxInt64 {
+			return int64(r)
+		}
+		if r > math.MaxInt64 && r <= math.MaxUint64 {
+			raise("REPEATABLE seed %d is out of range, the maximum is %d", uint64(r), int64(math.MaxInt64))
+		}
+	}
+	return -1
 }
 
 // applySampleCount fills size/percentage/method from a SampleCount node.

@@ -106,8 +106,10 @@ func TestCallUseCheckpointShapes(t *testing.T) {
 	if use.Catalog != "db" || use.Name != "main" {
 		t.Errorf("qualified use = %+v", use)
 	}
-	if msg := parseErr(t, "USE a.b.c"); !strings.Contains(msg, "USE database") {
-		t.Errorf("three-part USE error = %q", msg)
+	// since v2.0.1 a deeper target names a nested schema
+	use = parseAs[*ast.UseStatement](t, "USE a.b.c")
+	if use.Catalog != "a" || use.Name != "c" || !reflect.DeepEqual(use.Path, []string{"a", "b", "c"}) {
+		t.Errorf("nested use = %+v", use)
 	}
 	cp := parseAs[*ast.CheckpointStatement](t, "FORCE CHECKPOINT db")
 	if !cp.Force || cp.Catalog != "db" {
@@ -291,9 +293,56 @@ func TestExtensionStatementShapes(t *testing.T) {
 	if er.Operation != ast.ExternalResourceCreate || er.Type != "gpu" || er.Name != "g" || len(er.Options) != 1 {
 		t.Errorf("create external resource = %+v", er)
 	}
-	er = parseAs[*ast.ExternalResourceStatement](t, "SHOW ALL EXTERNAL RESOURCES")
-	if er.Operation != ast.ExternalResourceShow || !er.All {
-		t.Errorf("show external resources = %+v", er)
+	er = parseAs[*ast.ExternalResourceStatement](t, "CREATE EXTERNAL RESOURCE AWS.S3Tables.Bucket AS b")
+	if er.Type != "aws.s3tables.bucket" || er.Name != "b" {
+		t.Errorf("create external resource with a bare dotted type = %+v", er)
+	}
+	l = parseAs[*ast.LoadStatement](t, "INSTALL x FROM carlopi.github.io")
+	if l.Kind != ast.LoadTypeInstall || !l.RepoIsAlias || l.Repository != "carlopi.github.io" {
+		t.Errorf("install from a dotted repository name = %+v", l)
+	}
+	l = parseAs[*ast.LoadStatement](t, "CREATE EXTENSION REPOSITORY my-site.example.com")
+	if l.Kind != ast.LoadTypeCreateRepository || l.Repository != "my-site.example.com" || l.RepositoryURL != "" {
+		t.Errorf("create extension repository from host = %+v", l)
+	}
+}
+
+// TestShowExternalResources pins v2.0.1's desugaring of SHOW [ALL]
+// EXTERNAL RESOURCES [WITH TYPE t] and SHOW EXTERNAL RESOURCE TYPES into
+// queries over the duckdb_external_resources table functions.
+func TestShowExternalResources(t *testing.T) {
+	cases := []struct {
+		sql, fn string
+		args    []string
+	}{
+		{"SHOW EXTERNAL RESOURCES", "duckdb_external_resources", nil},
+		{"SHOW ALL EXTERNAL RESOURCES WITH TYPE Aws.Bucket", "duckdb_external_resources", []string{"discover", "type"}},
+		{"SHOW EXTERNAL RESOURCES WITH TYPE 'Quack@Local'", "duckdb_external_resources", []string{"type"}},
+		{"SHOW EXTERNAL RESOURCE TYPES", "duckdb_external_resource_types", nil},
+	}
+	for _, c := range cases {
+		sel := parseAs[*ast.SelectStatement](t, c.sql)
+		node, ok := sel.Node.(*ast.SelectNode)
+		if !ok {
+			t.Fatalf("%s: node = %T", c.sql, sel.Node)
+		}
+		ref, ok := node.FromTable.(*ast.TableFunctionRef)
+		if !ok {
+			t.Fatalf("%s: from = %T", c.sql, node.FromTable)
+		}
+		fn := ref.Function.(*ast.FunctionExpression)
+		var names []string
+		for _, a := range fn.Arguments {
+			names = append(names, a.Name)
+		}
+		if fn.FunctionName != c.fn || !reflect.DeepEqual(names, c.args) {
+			t.Errorf("%s: %s(%v)", c.sql, fn.FunctionName, names)
+		}
+	}
+	sel := parseAs[*ast.SelectStatement](t, "SHOW EXTERNAL RESOURCES WITH TYPE Aws.Bucket")
+	fn := sel.Node.(*ast.SelectNode).FromTable.(*ast.TableFunctionRef).Function.(*ast.FunctionExpression)
+	if v := fn.Arguments[0].Expr.(*ast.ConstantExpression).Value; v.Str != "aws.bucket" {
+		t.Errorf("bare type is folded to lowercase: %+v", v)
 	}
 }
 

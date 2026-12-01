@@ -215,6 +215,13 @@ type qualifiedName struct {
 // qualification, name) constructor's accessors: with one qualifier it is
 // the schema; with two or more the first is the catalog and the last the
 // schema.
+// qualifiedNameOf builds the AST QualifiedName for qualifiers plus a name
+// (the QualifiedName(vector<Identifier>, name) constructor).
+func qualifiedNameOf(quals []string, name string) ast.QualifiedName {
+	qn := newQualifiedName(quals)
+	return ast.QualifiedName{Catalog: qn.catalog, Schema: qn.schema, Qualification: qn.path, Name: name}
+}
+
 func newQualifiedName(quals []string) qualifiedName {
 	switch len(quals) {
 	case 0:

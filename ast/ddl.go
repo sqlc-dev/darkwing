@@ -4,7 +4,11 @@ package ast
 type QualifiedName struct {
 	Catalog string `json:"catalog,omitempty"`
 	Schema  string `json:"schema,omitempty"`
-	Name    string `json:"name"`
+	// Qualification is the full qualification path when it is deeper
+	// than catalog.schema (a nested schema chain); Catalog and Schema
+	// then hold QualifiedName::Catalog()/Schema() of it.
+	Qualification []string `json:"qualification,omitempty"`
+	Name          string   `json:"name"`
 }
 
 // OnCreateConflict mirrors DuckDB's OnCreateConflict: what CREATE does
@@ -230,8 +234,11 @@ type IndexElement struct {
 // CreateIndexInfo is CREATE INDEX. Port of CreateIndexInfo.
 type CreateIndexInfo struct {
 	CreateInfoBase
-	Unique bool          `json:"unique,omitempty"`
-	Table  QualifiedName `json:"table"`
+	Unique bool `json:"unique,omitempty"`
+	// Concurrently records CREATE INDEX CONCURRENTLY; DuckDB accepts the
+	// keyword and ignores it.
+	Concurrently bool          `json:"concurrently,omitempty"`
+	Table        QualifiedName `json:"table"`
 	// IndexType is the USING method (ART by default upstream; recorded
 	// verbatim here).
 	IndexType string         `json:"index_type,omitempty"`

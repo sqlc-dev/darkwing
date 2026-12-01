@@ -41,8 +41,8 @@ to packrat), and `cmd/difftest` mutates corpus seeds and diffs darkwing's
 verdicts against the pinned CLI (run nightly in CI while the nightly
 artifact matches the pin).
 
-Next: advancing the pin to the v2.0.0 tag when it lands (milestone 7),
-then sqlc integration.
+The pin tracks DuckDB releases (currently v2.0.1, see
+`internal/grammar/README.md`). Next: sqlc integration.
 
 ```
 $ go run ./cmd/debug-parse 'SELECT 1'

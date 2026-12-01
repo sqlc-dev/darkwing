@@ -216,6 +216,7 @@ func (f *factory) createExpression(ruleName string, expr *grammar.Expression, pa
 var packratMemoizedRules = []string{
 	"Expression",
 	"TableRef",
+	"ParensTableRef",
 	"Identifier",
 	"ColId",
 	"CatalogQualification",
@@ -251,12 +252,14 @@ func (f *factory) installOverrides() {
 	f.addRuleOverride("ReservedFunctionName", reserved(false, "SCALAR_FUNCTION_NAME"))
 	f.addRuleOverride("ReservedKeyword", reserved(false, "VARIABLE"))
 	f.addRuleOverride("TableFunctionName", ident(classTypeFunc, false, "TABLE_FUNCTION_NAME"))
+	f.addRuleOverride("ReservedTableFunctionName", reserved(false, "TABLE_FUNCTION_NAME"))
 	f.addRuleOverride("TypeName", ident(classTypeName, false, "TYPE_NAME"))
 	f.addRuleOverride("ReservedTypeName", reserved(false, "TYPE_NAME"))
 	f.addRuleOverride("PragmaName", ident(classColumnName, false, "PRAGMA_NAME"))
 	f.addRuleOverride("SettingName", ident(classColumnName, false, "SETTING_NAME"))
 	f.addRuleOverride("CopyOptionName", reserved(false, "VARIABLE"))
 	f.addRuleOverride("NumberLiteral", &numberLiteralMatcher{matcherMeta: matcherMeta{name: "NumberLiteral"}})
+	f.addRuleOverride("DottedName", &dottedNameMatcher{matcherMeta: matcherMeta{name: "DottedName"}})
 	f.addRuleOverride("StringLiteral", &stringLiteralMatcher{matcherMeta: matcherMeta{name: "StringLiteral"}})
 	f.addRuleOverride("OperatorLiteral", &operatorMatcher{})
 	f.addRuleOverride("AnyOperatorLiteral", &operatorMatcher{allOperators: true})
@@ -274,8 +277,8 @@ func OverrideRuleNames() []string {
 		"ReservedSchemaName", "TableName", "ReservedTableName", "ColumnName",
 		"ReservedColumnName", "IndexName", "ReservedIndexName", "SequenceName",
 		"FunctionName", "ReservedFunctionName", "ReservedKeyword",
-		"TableFunctionName", "TypeName", "ReservedTypeName", "PragmaName",
-		"SettingName", "CopyOptionName", "NumberLiteral", "StringLiteral",
+		"TableFunctionName", "ReservedTableFunctionName", "TypeName", "ReservedTypeName", "PragmaName",
+		"SettingName", "CopyOptionName", "NumberLiteral", "DottedName", "StringLiteral",
 		"OperatorLiteral", "AnyOperatorLiteral", "EndOfInput",
 	}
 }

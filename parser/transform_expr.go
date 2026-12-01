@@ -133,7 +133,7 @@ func point(sp ast.Span) ast.Span { return ast.Span{Start: sp.Start, End: sp.Star
 // transformExpression transforms an Expression node (or any node whose
 // sole child chain reaches the ladder).
 func (tc *transformContext) transformExpression(n tnode) ast.Expr {
-	return tc.transformLambdaArrow(n.sole())
+	return tc.transformLogicalOr(n.sole())
 }
 
 // transformExpressionList unwraps List(Expression).
@@ -147,25 +147,6 @@ func (tc *transformContext) transformExpressionList(n tnode) []ast.Expr {
 }
 
 // ---- the precedence ladder --------------------------------------------
-
-// LambdaArrowExpression <- LogicalOrExpression SingleArrowPair*
-// Left-associative like upstream: x -> y -> z is LAMBDA(LAMBDA(x, y), z);
-// only the outermost node carries a location.
-func (tc *transformContext) transformLambdaArrow(n tnode) ast.Expr {
-	result := tc.transformLogicalOr(n.child(0))
-	tails := n.child(1).repeat()
-	for i, t := range tails {
-		rhs := tc.transformLogicalOr(t.child(1))
-		l := &ast.LambdaExpression{LHS: result, Expr: rhs, SyntaxType: ast.LambdaSingleArrow}
-		if i == len(tails)-1 {
-			l.SetSpan(ast.Span{Start: n.span().Start, End: t.span().End})
-		} else {
-			l.SetSpan(invalidSpan)
-		}
-		result = l
-	}
-	return result
-}
 
 // LogicalOrExpression / LogicalAndExpression fold into one flattened
 // conjunction (upstream's TransformConjunction).
@@ -281,7 +262,10 @@ func (tc *transformContext) transformIs(n tnode) ast.Expr {
 			}}
 		case "IsOtherOperatorTail":
 			fold := tc.otherOperatorTail(t.node)
-			folds[i] = folded{t.kind, func(e ast.Expr) ast.Expr { return fold(e, -1, false) }}
+			folds[i] = folded{t.kind, func(e ast.Expr) ast.Expr {
+				result, _ := fold(e, invalidSpan, false)
+				return result
+			}}
 		case "IsCastTail":
 			typ := tc.transformType(t.node.child(1))
 			sp := t.node.span()
@@ -577,6 +561,9 @@ func (tc *transformContext) transformLikeClause(input ast.Expr, n tnode, negated
 		if caseInsensitive {
 			raise("ESCAPE clause is not supported with case-insensitive regular expression match operators")
 		}
+		if isRegex {
+			raise("ESCAPE clause is not supported with SIMILAR TO and regular expression match operators")
+		}
 		switch name {
 		case "~~":
 			name = "like_escape"
@@ -645,65 +632,147 @@ func comparisonFromOpText(op string) (ast.ExpressionType, bool) {
 	return "", false
 }
 
-// OtherOperatorExpression <- InfixOtherOperatorExpression / CustomPrefixExpression
+// OtherOperatorExpression <- InfixOtherOperatorExpression
 func (tc *transformContext) transformOtherOperator(n tnode) ast.Expr {
-	_, alt := n.sole().choice()
-	switch alt.name() {
-	case "InfixOtherOperatorExpression":
-		return tc.transformInfixOtherOperator(alt)
-	case "CustomPrefixExpression":
-		// CustomPrefixExpression <- OperatorLiteral OtherOperatorExpression
-		operand := tc.transformOtherOperator(alt.child(1))
-		return operatorFunction(alt.span(), keywordOfOp(alt.child(0)), operand)
-	}
-	shapeError(alt, "unknown OtherOperatorExpression alternative")
-	return nil
+	return tc.transformInfixOtherOperator(n.sole())
 }
 
 // InfixOtherOperatorExpression <- BitwiseExpression OtherOperatorTail*
+// OtherOperatorTail <- AnyAllSubqueryTail / OtherOperatorExpressionTail / SingleArrowTail
+//
+// Port of TransformInfixOtherOperatorExpression. Only the final result
+// carries a location, the whole expression's. Like upstream, an ALL
+// comparison and an ANY over a list end the fold: the tails after it are
+// dropped.
 func (tc *transformContext) transformInfixOtherOperator(n tnode) ast.Expr {
 	expr := tc.transformBitwise(n.child(0))
 	tails := n.child(1).repeat()
-	folds := make([]func(ast.Expr, int, bool) ast.Expr, len(tails))
+	// upstream transforms every tail before folding them
+	folds := make([]otherOperatorFold, len(tails))
 	for i, tail := range tails {
 		folds[i] = tc.otherOperatorTail(tail)
 	}
+	whole := n.span()
 	for i, fold := range folds {
-		expr = fold(expr, n.span().Start, i == len(tails)-1)
+		result, done := fold(expr, whole, i == len(folds)-1)
+		if done {
+			return result
+		}
+		expr = result
 	}
 	return expr
 }
 
-// otherOperatorTail transforms OtherOperatorTail <- OtherOperator
-// BitwiseExpression and returns the fold applying it to a left operand.
-// exprStart < 0 means the fold's result gets no location of its own.
-func (tc *transformContext) otherOperatorTail(tail tnode) func(ast.Expr, int, bool) ast.Expr {
-	_, opAlt := tail.child(0).sole().choice()
-	rhsNode := tail.child(1)
-	rhs := tc.transformBitwise(rhsNode)
-	end := rhsNode.span().End
-	span := func(exprStart int, outermost bool) ast.Span {
-		if exprStart < 0 || !outermost {
-			return invalidSpan
-		}
-		return ast.Span{Start: exprStart, End: end}
-	}
-	switch opAlt.name() {
-	case "AnyAllParsedOperator":
-		return func(input ast.Expr, exprStart int, outermost bool) ast.Expr {
-			whole := ast.Span{Start: exprStart, End: end}
-			if exprStart < 0 {
-				whole = invalidSpan
+// otherOperatorFold applies one OtherOperatorTail to its left operand.
+// whole is the enclosing expression's extent, set on the result when
+// outermost (a fold that ends the chain early sets it too); done reports
+// that upstream returns the result at once.
+type otherOperatorFold func(input ast.Expr, whole ast.Span, outermost bool) (ast.Expr, bool)
+
+// otherOperatorTail transforms OtherOperatorTail <- AnyAllSubqueryTail /
+// OtherOperatorExpressionTail / SingleArrowTail and returns the fold
+// applying it.
+func (tc *transformContext) otherOperatorTail(tail tnode) otherOperatorFold {
+	_, alt := tail.sole().choice()
+	switch alt.name() {
+	case "SingleArrowTail":
+		body, chain := tc.singleArrowTail(alt)
+		return func(input ast.Expr, whole ast.Span, outermost bool) (ast.Expr, bool) {
+			var result ast.Expr = singleArrowLambda(input, body)
+			for _, link := range chain {
+				if link.double {
+					result = operatorFunction(invalidSpan, "->>", result, link.expr)
+				} else {
+					result = singleArrowLambda(result, link.expr)
+				}
 			}
-			return tc.transformAnyAll(input, opAlt.sole(), rhs, whole)
+			if outermost {
+				setSpan(result, whole)
+			}
+			return result, false
 		}
-	case "NamedOtherOperator":
-		return func(input ast.Expr, exprStart int, outermost bool) ast.Expr {
-			return tc.transformNamedOperator(input, opAlt.sole(), rhs, span(exprStart, outermost))
+	case "AnyAllSubqueryTail":
+		// AnyAllSubqueryTail <- AnyAllParsedOperator SubqueryReference
+		stmt := tc.transformSelectInternalStatement(alt.child(1).sole().parens())
+		rhs := &ast.SubqueryExpression{Subquery: stmt, SubqueryType: ast.SubqueryScalar,
+			ComparisonType: ast.InvalidExpressionType}
+		op := alt.child(0).sole()
+		return func(input ast.Expr, whole ast.Span, outermost bool) (ast.Expr, bool) {
+			return tc.transformAnyAll(input, op, rhs, true, whole, outermost)
 		}
+	case "OtherOperatorExpressionTail":
+		// OtherOperatorExpressionTail <- OtherOperator BitwiseExpression
+		_, opAlt := alt.child(0).sole().choice()
+		rhs := tc.transformBitwise(alt.child(1))
+		switch opAlt.name() {
+		case "AnyAllParsedOperator":
+			return func(input ast.Expr, whole ast.Span, outermost bool) (ast.Expr, bool) {
+				return tc.transformAnyAll(input, opAlt.sole(), rhs, false, whole, outermost)
+			}
+		case "NamedOtherOperator":
+			return func(input ast.Expr, whole ast.Span, outermost bool) (ast.Expr, bool) {
+				sp := invalidSpan
+				if outermost {
+					sp = whole
+				}
+				return tc.transformNamedOperator(input, opAlt.sole(), rhs, sp), false
+			}
+		}
+		shapeError(opAlt, "unknown other-operator")
 	}
-	shapeError(opAlt, "unknown other-operator")
+	shapeError(alt, "unknown OtherOperatorTail alternative")
 	return nil
+}
+
+func singleArrowLambda(lhs, body ast.Expr) *ast.LambdaExpression {
+	l := &ast.LambdaExpression{LHS: lhs, Expr: body, SyntaxType: ast.LambdaSingleArrow}
+	l.SetSpan(invalidSpan)
+	return l
+}
+
+// arrowLink is one ArrowChainLink: a '->' (lambda) or '->>' (JSON
+// extract) applied to the expression built so far.
+type arrowLink struct {
+	double bool
+	expr   ast.Expr
+}
+
+// singleArrowTail transforms SingleArrowTail <- '->' SingleArrowBody into
+// the arrow's operand and the arrows that chain after it
+// (TransformSingleArrowTail + TransformArrowChainBody/ArrowFullBody):
+//
+//	SingleArrowBody <- ArrowChainBody / ArrowFullBody
+//	ArrowChainBody <- BitwiseExpression ArrowChainTail+
+//	ArrowChainTail <- DoubleArrowTail / SingleArrowTail
+//	DoubleArrowTail <- '->>' BitwiseExpression
+//	ArrowFullBody <- LogicalOrExpression
+func (tc *transformContext) singleArrowTail(n tnode) (ast.Expr, []arrowLink) {
+	_, body := n.child(1).sole().choice()
+	switch body.name() {
+	case "ArrowFullBody":
+		return tc.transformLogicalOr(body.sole()), nil
+	case "ArrowChainBody":
+		operand := tc.transformBitwise(body.child(0))
+		var chain []arrowLink
+		// flatten the chain: a nested '->' carries the arrows that follow
+		// its own operand
+		for _, t := range body.child(1).repeat() {
+			_, alt := t.sole().choice()
+			switch alt.name() {
+			case "DoubleArrowTail":
+				chain = append(chain, arrowLink{double: true, expr: tc.transformBitwise(alt.child(1))})
+			case "SingleArrowTail":
+				e, nested := tc.singleArrowTail(alt)
+				chain = append(chain, arrowLink{expr: e})
+				chain = append(chain, nested...)
+			default:
+				shapeError(alt, "unknown ArrowChainTail alternative")
+			}
+		}
+		return operand, chain
+	}
+	shapeError(body, "unknown SingleArrowBody alternative")
+	return nil, nil
 }
 
 // operatorFunction ports TransformOperatorFunction: an operator call,
@@ -721,42 +790,58 @@ func operatorFunction(sp ast.Span, name string, args ...ast.Expr) *ast.FunctionE
 }
 
 // AnyAllOperator <- AnyOperatorLiteral AnyOrAll
-func (tc *transformContext) transformAnyAll(input ast.Expr, n tnode, rhs ast.Expr, whole ast.Span) ast.Expr {
+func (tc *transformContext) transformAnyAll(input ast.Expr, n tnode, rhs ast.Expr, isSubquery bool, whole ast.Span, outermost bool) (ast.Expr, bool) {
 	opText := keywordOfOp(n.child(0))
 	_, anyOrAll := n.child(1).sole().choice()
 	isAll := anyOrAll.name() == "SubqueryAll"
 	cmp, ok := comparisonFromOpText(opText)
 	if !ok {
-		if sub, isSub := rhs.(*ast.SubqueryExpression); isSub && sub.SubqueryType == ast.SubqueryScalar {
+		if isSubquery {
 			raise("ANY and ALL operators require one of =,<>,>,<,>=,<= comparisons!")
 		}
 		switch opText {
 		case "~", "~*", "!~", "!~*":
-			return regexAnyAll(input, rhs, opText, isAll, whole)
+			// the fold continues past a regex ANY/ALL: only the final
+			// result takes the expression's location
+			sp := invalidSpan
+			if outermost {
+				sp = whole
+			}
+			return regexAnyAll(input, rhs, opText, isAll, sp), false
 		}
 		raise("Unsupported comparison \"%s\" for ANY/ALL subquery", opText)
 	}
 	if isAll {
 		cmp = negatedComparison[cmp]
 	}
-	sub := tc.anySubquery(input, rhs, cmp)
+	sub := tc.anySubquery(input, rhs, isSubquery, cmp)
 	if isAll {
 		// x > ALL(...) becomes NOT(x <= ANY(...)); the synthesized
-		// subquery node carries no location, the NOT the full extent
+		// subquery node carries no location, the NOT the full extent.
+		// Upstream returns it at once, dropping any later tails.
 		sub.SetSpan(invalidSpan)
-		return notExpr(whole, sub)
+		return notExpr(whole, sub), true
 	}
-	sub.SetSpan(whole)
-	return sub
+	if !isSubquery {
+		// ANY over a list: also returned at once
+		sub.SetSpan(whole)
+		return sub, true
+	}
+	if outermost {
+		sub.SetSpan(whole)
+	} else {
+		sub.SetSpan(invalidSpan)
+	}
+	return sub, false
 }
 
-// anySubquery builds SUBQUERY(ANY): a subquery rhs is used directly, any
-// other expression is wrapped in SELECT unnest(rhs) — upstream's
-// TransformAnyAll.
-func (tc *transformContext) anySubquery(input, rhs ast.Expr, cmp ast.ExpressionType) *ast.SubqueryExpression {
+// anySubquery builds SUBQUERY(ANY): a subquery rhs (AnyAllSubqueryTail)
+// is used directly, any other expression is wrapped in SELECT unnest(rhs)
+// — upstream's TransformInfixOtherOperatorExpression.
+func (tc *transformContext) anySubquery(input, rhs ast.Expr, isSubquery bool, cmp ast.ExpressionType) *ast.SubqueryExpression {
 	var stmt *ast.SelectStatement
-	if sub, ok := rhs.(*ast.SubqueryExpression); ok && sub.SubqueryType == ast.SubqueryScalar {
-		stmt = sub.Subquery
+	if isSubquery {
+		stmt = rhs.(*ast.SubqueryExpression).Subquery
 	} else {
 		sel := &ast.SelectNode{
 			SelectList:        []ast.Expr{fnCall(invalidSpan, "unnest", rhs)},
@@ -1063,15 +1148,36 @@ func decimalValueString(digits string, scale int) string {
 	return sign + digits[:cut] + "." + digits[cut:]
 }
 
-// AtTimeZoneExpression <- PrefixExpression AtTimeZoneExpressionTail*
+// AtTimeZoneExpression <- UnaryExpression AtTimeZoneExpressionTail*
 // x AT TIME ZONE tz  ->  timezone(tz, x)
 func (tc *transformContext) transformAtTimeZone(n tnode) ast.Expr {
-	expr := tc.transformPrefix(n.child(0))
-	for _, tail := range n.child(1).repeat() {
-		rhs := tc.transformPrefix(tail.child(1))
-		expr = fnCall(ast.Span{Start: n.span().Start, End: tail.span().End}, "timezone", rhs, expr)
+	expr := tc.transformUnary(n.child(0))
+	tails := n.child(1).repeat()
+	for i, tail := range tails {
+		rhs := tc.transformUnary(tail.child(1))
+		// only the outermost call of the fold carries a location
+		sp := invalidSpan
+		if i == len(tails)-1 {
+			sp = ast.Span{Start: n.span().Start, End: tail.span().End}
+		}
+		expr = fnCall(sp, "timezone", rhs, expr)
 	}
 	return expr
+}
+
+// UnaryExpression <- PrefixExpression / CustomPrefixExpression
+func (tc *transformContext) transformUnary(n tnode) ast.Expr {
+	_, alt := n.sole().choice()
+	switch alt.name() {
+	case "PrefixExpression":
+		return tc.transformPrefix(alt)
+	case "CustomPrefixExpression":
+		// CustomPrefixExpression <- OperatorLiteral TildeExpression
+		operand := tc.transformTilde(alt.child(1))
+		return operatorFunction(alt.span(), keywordOfOp(alt.child(0)), operand)
+	}
+	shapeError(alt, "unknown UnaryExpression alternative")
+	return nil
 }
 
 // PrefixExpression <- PrefixOperator* BaseExpression

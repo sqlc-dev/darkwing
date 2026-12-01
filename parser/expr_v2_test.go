@@ -44,7 +44,7 @@ func TestV2QueryErrors(t *testing.T) {
 		{"SELECT * FROM LATERAL range(3) TABLESAMPLE 10%", "TABLESAMPLE cannot be applied to a LATERAL table function"},
 		{"PIVOT t", "PIVOT requires an ON, USING or GROUP BY clause"},
 		{"PIVOT t ON a IN (x.y)", "PIVOT IN list cannot contain qualified column references"},
-		{"SELECT * EXCLUDE (i) REPLACE (i+100 AS i) FROM integers", `Column ""i"" cannot occur in both EXCLUDE and REPLACE list`},
+		{"SELECT * EXCLUDE (i) REPLACE (i+100 AS i) FROM integers", `Column "i" cannot occur in both EXCLUDE and REPLACE list`},
 		{"SELECT * EXCLUDE (a.b.c.d.e) FROM t", "Expected at most 4 entries (catalog.schema.table.column), but found 5 entries (input: a.b.c.d.e)"},
 		{"SUMMARIZE", "Expected table name with SUMMARIZE"},
 		{"SHOW ''", "Expected a table name, but got an empty string"},

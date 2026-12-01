@@ -184,16 +184,20 @@ func (tc *transformContext) transformCopyOptions(n tnode) []ast.GenericOption {
 		}
 		return out
 	case "SpecializedOptionList":
-		// SpecializedOption SpecializedOptionTail*
-		out := []ast.GenericOption{tc.transformSpecializedOption(alt.child(0))}
-		for _, tail := range alt.child(1).repeat() {
-			// SpecializedOptionTail <- ','? SpecializedOption
-			out = append(out, tc.transformSpecializedOption(tail.child(1)))
-		}
-		return out
+		return tc.transformSpecializedOptionList(alt)
 	}
 	shapeError(alt, "unknown copy option list")
 	return nil
+}
+
+// SpecializedOptionList <- SpecializedOption SpecializedOptionTail*
+func (tc *transformContext) transformSpecializedOptionList(n tnode) []ast.GenericOption {
+	out := []ast.GenericOption{tc.transformSpecializedOption(n.child(0))}
+	for _, tail := range n.child(1).repeat() {
+		// SpecializedOptionTail <- ','? SpecializedOption
+		out = append(out, tc.transformSpecializedOption(tail.child(1)))
+	}
+	return out
 }
 
 // CopyGenericOption <- OrderByCopyOption / PartitionedByCopyOption / GenericCopyOption

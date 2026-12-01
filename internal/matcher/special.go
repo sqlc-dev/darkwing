@@ -423,3 +423,101 @@ func (m *operatorMatcher) matchInternal(s *state) ParseResult {
 func (m *operatorMatcher) String() string {
 	return "OPERATOR"
 }
+
+// dottedNameMatcher matches a dotted name spelled without quotes
+// ('carlopi.github.io', 'my-website.com'). The lexer cuts such a name into
+// words, '.' and '-' tokens; this matcher glues them back together as long
+// as they touch (no whitespace or comment in between) and the result is a
+// dotted name (isDottedName). Port of DottedNameMatcher.
+type dottedNameMatcher struct {
+	matcherMeta
+}
+
+// isDottedNamePart reports whether a token can be part of an unquoted
+// dotted name: a plain word or number, or a lone '.' or '-'
+// (DottedNameMatcher::IsNamePart).
+func isDottedNamePart(tok *token.Token) bool {
+	if tok.Text == "" {
+		return false
+	}
+	switch tok.Kind {
+	case token.Keyword, token.Identifier, token.Number:
+		return true
+	case token.Operator:
+		return tok.Text == "." || tok.Text == "-"
+	default:
+		return false
+	}
+}
+
+// isDottedName is DottedNameMatcher::IsDottedName: two or more labels
+// separated by single dots, each label one or more words joined by single
+// dashes, each word one or more letters, digits or '_' (bytes outside ASCII
+// count as letters).
+func isDottedName(text string) bool {
+	labels := 0
+	wordLen := 0
+	for i := 0; i <= len(text); i++ {
+		c := byte('.')
+		if i < len(text) {
+			c = text[i]
+		}
+		if c == '.' || c == '-' {
+			// a separator ends a word, which must not be empty
+			if wordLen == 0 {
+				return false
+			}
+			wordLen = 0
+			if c == '.' {
+				labels++
+			}
+			continue
+		}
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c < 0x80 {
+			return false
+		}
+		wordLen++
+	}
+	return labels >= 2
+}
+
+func (m *dottedNameMatcher) matchInternal(s *state) ParseResult {
+	tok := s.current()
+	if tok == nil {
+		return nil
+	}
+	start := tok.Span.Start
+	end := start
+	count := 0
+	var sb strings.Builder
+	for {
+		next := s.current()
+		if next == nil || next.Span.Start != end || !isDottedNamePart(next) {
+			break
+		}
+		sb.WriteString(next.Text)
+		end = next.Span.Start + len(next.Text)
+		s.pos++
+		count++
+	}
+	text := sb.String()
+	if count == 0 || !isDottedName(text) {
+		s.pos -= count
+		return nil
+	}
+	if s.pos > s.max {
+		s.max = s.pos
+	}
+	// identifier case folding is not ported (see identifierMatcher)
+	ir := &IdentifierResult{Identifier: text}
+	ir.name = m.name
+	ir.offset, ir.hasOffset = start, true
+	ir.length, ir.hasLength = end-start, true
+	return ir
+}
+
+func (m *dottedNameMatcher) String() string {
+	return "DOTTED_NAME"
+}

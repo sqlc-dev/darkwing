@@ -464,9 +464,16 @@ func (l *lexer) run() error {
 				lastPos = i + 1
 				break
 			}
-			if charIsInitialNumber(c) {
+			// '.' starts a number only as a leading decimal (.5); otherwise
+			// it is the qualifier (t.a, t.*) and is its own token
+			if charIsInitialNumber(c) && (c != '.' || (i+1 < n && charIsDigit(sql[i+1]))) {
 				state = stateNumeric
 				lastPos = i
+				break
+			}
+			if c == '.' {
+				l.push(token.Operator, ".", lastPos)
+				lastPos = i + 1
 				break
 			}
 			if charIsSpecialStringPrefix(c) {

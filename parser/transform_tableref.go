@@ -57,6 +57,22 @@ func (tc *transformContext) transformTableRef(n tnode) ast.TableRef {
 	return ref
 }
 
+// JoinedTableRef <- JoinedTableRefChain / ParensTableRef
+// JoinedTableRefChain <- InnerTableRef JoinOrPivot+
+// Only a join (or pivot), or another parenthesized one, can stand in
+// parentheses.
+func (tc *transformContext) transformJoinedTableRef(n tnode) ast.TableRef {
+	_, alt := n.sole().choice()
+	switch alt.name() {
+	case "JoinedTableRefChain":
+		return tc.transformTableRef(alt)
+	case "ParensTableRef":
+		return tc.transformParensTableRef(alt)
+	}
+	shapeError(alt, "unknown JoinedTableRef alternative")
+	return nil
+}
+
 // InnerTableRef <- ValuesRef / TableFunction / TableSubquery / BaseTableRef / ParensTableRef
 func (tc *transformContext) transformInnerTableRef(n tnode) ast.TableRef {
 	_, alt := n.sole().choice()
@@ -126,43 +142,48 @@ func (tc *transformContext) transformInnerTableRef(n tnode) ast.TableRef {
 	case "BaseTableRef":
 		return tc.transformBaseTableRef(alt)
 	case "ParensTableRef":
-		// TableAliasColon? Parens(TableRef) TableAlias? SampleClause?
-		inner := tc.transformTableRef(alt.child(1).parens())
-		alias := ""
-		var colAliases []string
-		if colon, ok := alt.child(0).opt(); ok {
-			alias = identifierText(colon.child(0))
-		}
-		if aliasNode, ok := alt.child(2).opt(); ok {
-			alias, colAliases = tc.transformTableAlias(aliasNode)
-		}
-		if alias != "" || len(colAliases) > 0 {
-			// aliasing a parenthesized join, VALUES list or subquery wraps
-			// it in a fresh subquery carrying the alias
-			switch inner.(type) {
-			case *ast.ExpressionListRef, *ast.JoinRef, *ast.SubqueryRef:
-				sub := &ast.SubqueryRef{Subquery: &ast.SelectStatement{Node: starSelect(inner, invalidSpan)}}
-				sub.SetSpan(alt.span())
-				inner = sub
-			}
-		}
-		if alias != "" {
-			setRefAlias(inner, alias)
-			// an aliased parenthesized ref takes the whole ref's span
-			if sp, ok := inner.(interface{ SetSpan(ast.Span) }); ok {
-				sp.SetSpan(alt.span())
-			}
-		}
-		if len(colAliases) > 0 {
-			setRefColumnAliases(inner, colAliases)
-		}
-		if sc, ok := alt.child(3).opt(); ok {
-			setRefSample(inner, tc.transformSampleClause(sc))
-		}
-		return inner
+		return tc.transformParensTableRef(alt)
 	}
 	shapeError(alt, "unknown inner table ref")
 	return nil
+}
+
+// ParensTableRef <- TableAliasColon? Parens(JoinedTableRef) TableAlias? SampleClause?
+func (tc *transformContext) transformParensTableRef(alt tnode) ast.TableRef {
+	// TableAliasColon? Parens(JoinedTableRef) TableAlias? SampleClause?
+	inner := tc.transformJoinedTableRef(alt.child(1).parens())
+	alias := ""
+	var colAliases []string
+	if colon, ok := alt.child(0).opt(); ok {
+		alias = identifierText(colon.child(0))
+	}
+	if aliasNode, ok := alt.child(2).opt(); ok {
+		alias, colAliases = tc.transformTableAlias(aliasNode)
+	}
+	if alias != "" || len(colAliases) > 0 {
+		// aliasing a parenthesized join, VALUES list or subquery wraps
+		// it in a fresh subquery carrying the alias
+		switch inner.(type) {
+		case *ast.ExpressionListRef, *ast.JoinRef, *ast.SubqueryRef:
+			sub := &ast.SubqueryRef{Subquery: &ast.SelectStatement{Node: starSelect(inner, invalidSpan)}}
+			sub.SetSpan(alt.span())
+			inner = sub
+		}
+	}
+	if alias != "" {
+		setRefAlias(inner, alias)
+		// an aliased parenthesized ref takes the whole ref's span
+		if sp, ok := inner.(interface{ SetSpan(ast.Span) }); ok {
+			sp.SetSpan(alt.span())
+		}
+	}
+	if len(colAliases) > 0 {
+		setRefColumnAliases(inner, colAliases)
+	}
+	if sc, ok := alt.child(3).opt(); ok {
+		setRefSample(inner, tc.transformSampleClause(sc))
+	}
+	return inner
 }
 
 // setRefAlias assigns the alias on any table ref type.
@@ -421,14 +442,14 @@ func (tc *transformContext) transformTableFunction(n tnode) ast.TableRef {
 
 // qualifiedFunctionExpr builds the call expression for a qualified table
 // function plus its argument list (shared by table functions and CALL).
-// QualifiedTableFunction <- CatalogQualification? SchemaQualification* TableFunctionName
 // TableFunctionArguments <- Parens(List(FunctionArgument)?)
 func (tc *transformContext) qualifiedFunctionExpr(qualified, args tnode) *ast.FunctionExpression {
 	fn := &ast.FunctionExpression{}
 	fn.SetSpan(invalidSpan)
-	qn := qualifiedTableFunction(qualified)
+	quals, name := qualifiedTableFunctionParts(qualified)
+	qn := newQualifiedName(quals)
 	fn.Catalog, fn.Schema, fn.Qualification = qn.catalog, qn.schema, qn.path
-	fn.FunctionName = strings.ToLower(identifierText(qualified.child(2)))
+	fn.FunctionName = strings.ToLower(identifierText(name))
 	if list, ok := args.sole().parens().opt(); ok {
 		for _, a := range list.listElems() {
 			fn.Arguments = append(fn.Arguments, tc.transformFunctionArgument(a))
@@ -437,18 +458,29 @@ func (tc *transformContext) qualifiedFunctionExpr(qualified, args tnode) *ast.Fu
 	return fn
 }
 
-// qualifiedTableFunction ports TransformQualifiedTableFunction:
-// CatalogQualification? SchemaQualification* TableFunctionName, the
-// qualifiers forming one QualifiedName path.
-func qualifiedTableFunction(qualified tnode) qualifiedName {
-	var quals []string
-	if cq, ok := qualified.child(0).opt(); ok {
-		quals = append(quals, identifierText(cq.child(0)))
+// qualifiedTableFunctionParts splits QualifiedTableFunction into its
+// qualifiers and the function name node:
+//
+//	QualifiedTableFunction <- CatalogReservedSchemaTableFunctionName / TableFunctionNameAsQualifiedName
+//	CatalogReservedSchemaTableFunctionName <- CatalogQualification SchemaQualification* ReservedTableFunctionName
+//	TableFunctionNameAsQualifiedName <- TableFunctionName
+//
+// After a qualification a reserved keyword can name the function
+// (g.describe('a')).
+func qualifiedTableFunctionParts(qualified tnode) ([]string, tnode) {
+	_, alt := qualified.sole().choice()
+	switch alt.name() {
+	case "CatalogReservedSchemaTableFunctionName":
+		quals := []string{identifierText(alt.child(0).child(0))}
+		for _, sq := range alt.child(1).repeat() {
+			quals = append(quals, identifierText(sq.child(0)))
+		}
+		return quals, alt.child(2)
+	case "TableFunctionNameAsQualifiedName":
+		return nil, alt.sole()
 	}
-	for _, sq := range qualified.child(1).repeat() {
-		quals = append(quals, identifierText(sq.child(0)))
-	}
-	return newQualifiedName(quals)
+	shapeError(alt, "unknown QualifiedTableFunction alternative")
+	return nil, tnode{}
 }
 
 // ---- joins -------------------------------------------------------------
@@ -618,8 +650,9 @@ func (tc *transformContext) transformNearestBareRef(n tnode) ast.TableRef {
 		ref := &ast.TableFunctionRef{}
 		ref.SetSpan(alt.span())
 		qualified := alt.child(1)
-		fn := &ast.FunctionExpression{FunctionName: strings.ToLower(identifierText(qualified.child(2)))}
-		qn := qualifiedTableFunction(qualified)
+		quals, name := qualifiedTableFunctionParts(qualified)
+		fn := &ast.FunctionExpression{FunctionName: strings.ToLower(identifierText(name))}
+		qn := newQualifiedName(quals)
 		fn.Catalog, fn.Schema, fn.Qualification = qn.catalog, qn.schema, qn.path
 		if list, ok := alt.child(2).sole().parens().opt(); ok {
 			for _, a := range list.listElems() {
@@ -647,7 +680,8 @@ func (tc *transformContext) transformNearestBareRef(n tnode) ast.TableRef {
 		}
 		return ref
 	case "NearestParensTableRef":
-		inner := tc.transformTableRef(alt.child(0).parens())
+		// Parens(JoinedTableRef) SampleClause?
+		inner := tc.transformJoinedTableRef(alt.child(0).parens())
 		if sc, ok := alt.child(1).opt(); ok {
 			setRefSample(inner, tc.transformSampleClause(sc))
 		}

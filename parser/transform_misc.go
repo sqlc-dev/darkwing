@@ -131,22 +131,32 @@ func (tc *transformContext) transformSettingTarget(n tnode) (string, ast.SetScop
 		return identifierText(alt.child(1)), ast.SetScopeVariable
 	case "SetSetting":
 		// SettingScope? SettingName
-		scope := ast.SetScopeAutomatic
-		if sc, ok := alt.child(0).opt(); ok {
-			_, kind := sc.sole().choice()
-			switch kind.name() {
-			case "LocalScope":
-				scope = ast.SetScopeLocal
-			case "SessionScope":
-				scope = ast.SetScopeSession
-			case "GlobalScope":
-				scope = ast.SetScopeGlobal
-			}
-		}
-		return identifierText(alt.child(1)), scope
+		return identifierText(alt.child(1)), settingScope(alt.child(0))
 	}
 	shapeError(alt, "unknown setting target")
 	return "", ast.SetScopeAutomatic
+}
+
+// settingScope maps an optional SettingScope <- LocalScope / SessionScope
+// / GlobalScope; absent is AUTOMATIC. SET/RESET LOCAL raise
+// NotImplemented upstream (post-parse for the corpus); darkwing keeps the
+// scope and accepts.
+func settingScope(n tnode) ast.SetScope {
+	sc, ok := n.opt()
+	if !ok {
+		return ast.SetScopeAutomatic
+	}
+	_, kind := sc.sole().choice()
+	switch kind.name() {
+	case "LocalScope":
+		return ast.SetScopeLocal
+	case "SessionScope":
+		return ast.SetScopeSession
+	case "GlobalScope":
+		return ast.SetScopeGlobal
+	}
+	shapeError(kind, "unknown setting scope")
+	return ast.SetScopeAutomatic
 }
 
 // SetStatement <- 'SET' SetAssignmentOrTimeZone
@@ -155,9 +165,9 @@ func (tc *transformContext) transformSet(n tnode) ast.Stmt {
 	_, alt := n.child(1).sole().choice()
 	switch alt.name() {
 	case "SetSchema":
-		// 'SCHEMA' StringLiteral
-		stmt := &ast.SetStatement{Name: "schema", Scope: ast.SetScopeAutomatic}
-		stmt.Value = constExpr(invalidSpan, varcharValue(identifierText(alt.child(1))))
+		// SettingScope? 'SCHEMA' StringLiteral
+		stmt := &ast.SetStatement{Name: "schema", Scope: settingScope(alt.child(0))}
+		stmt.Value = constExpr(invalidSpan, varcharValue(identifierText(alt.child(2))))
 		stmt.SetSpan(sp)
 		return stmt
 	case "StandardAssignment":
@@ -173,8 +183,17 @@ func (tc *transformContext) transformSet(n tnode) ast.Stmt {
 		value := values[0]
 		switch v := value.(type) {
 		case *ast.ColumnRefExpression:
-			// a bare identifier value is its name as a string
-			value = constExpr(invalidSpan, varcharValue(v.ColumnNames[len(v.ColumnNames)-1]))
+			// a bare identifier value is its name as a string; a
+			// qualified one is kept whole (ColumnRefExpression::ToString)
+			text := v.ColumnNames[len(v.ColumnNames)-1]
+			if len(v.ColumnNames) > 1 {
+				parts := make([]string, len(v.ColumnNames))
+				for i, c := range v.ColumnNames {
+					parts[i] = sqlIdentifier(c)
+				}
+				text = strings.Join(parts, ".")
+			}
+			value = constExpr(invalidSpan, varcharValue(text))
 		case *ast.DefaultExpression:
 			stmt := &ast.ResetStatement{Name: name, Scope: scope}
 			stmt.SetSpan(sp)
@@ -184,14 +203,15 @@ func (tc *transformContext) transformSet(n tnode) ast.Stmt {
 		stmt.SetSpan(sp)
 		return stmt
 	case "SetTimeZone":
-		// 'TIME' 'ZONE' ZoneValue
-		value := tc.transformZoneValue(alt.child(2))
+		// SettingScope? 'TIME' 'ZONE' ZoneValue
+		scope := settingScope(alt.child(0))
+		value := tc.transformZoneValue(alt.child(3))
 		if _, isDefault := value.(*ast.DefaultExpression); isDefault {
-			stmt := &ast.ResetStatement{Name: "timezone", Scope: ast.SetScopeAutomatic}
+			stmt := &ast.ResetStatement{Name: "timezone", Scope: scope}
 			stmt.SetSpan(sp)
 			return stmt
 		}
-		stmt := &ast.SetStatement{Name: "timezone", Scope: ast.SetScopeAutomatic, Value: value}
+		stmt := &ast.SetStatement{Name: "timezone", Scope: scope, Value: value}
 		stmt.SetSpan(sp)
 		return stmt
 	}
@@ -240,10 +260,24 @@ func intervalCast(s string) ast.Expr {
 	return cast
 }
 
-// ResetStatement <- 'RESET' SetVariableOrSetting. RESET LOCAL raises
-// NotImplemented upstream (post-parse); darkwing keeps the scope.
+// ResetStatement <- 'RESET' ResetTarget
+// ResetTarget <- ResetTimeZone / ResetVariableOrSetting
+// ResetTimeZone <- SettingScope? 'TIME' 'ZONE'
+// ResetVariableOrSetting <- SetVariableOrSetting
+// RESET LOCAL raises NotImplemented upstream (post-parse); darkwing keeps
+// the scope.
 func (tc *transformContext) transformReset(n tnode) ast.Stmt {
-	name, scope := tc.transformSettingTarget(n.child(1))
+	var name string
+	var scope ast.SetScope
+	_, alt := n.child(1).sole().choice()
+	switch alt.name() {
+	case "ResetTimeZone":
+		name, scope = "timezone", settingScope(alt.child(0))
+	case "ResetVariableOrSetting":
+		name, scope = tc.transformSettingTarget(alt.sole())
+	default:
+		shapeError(alt, "unknown RESET target")
+	}
 	stmt := &ast.ResetStatement{Name: name, Scope: scope}
 	stmt.SetSpan(n.span())
 	return stmt
@@ -334,11 +368,17 @@ func (tc *transformContext) transformUse(n tnode) ast.Stmt {
 		stmt.Name = identifierText(alt)
 	case "UseTargetCatalogSchema":
 		// CatalogName '.' ReservedSchemaName DotIdentifier*
-		if len(alt.child(3).repeat()) > 0 {
-			raise("Expected \"USE database\" or \"USE database.schema\"")
-		}
+		// DotIdentifier <- '.' Identifier extends the path into nested
+		// schemas (QualifiedName::FromPath)
 		stmt.Catalog = identifierText(alt.child(0))
 		stmt.Name = identifierText(alt.child(2))
+		if dots := alt.child(3).repeat(); len(dots) > 0 {
+			stmt.Path = []string{stmt.Catalog, stmt.Name}
+			for _, d := range dots {
+				stmt.Path = append(stmt.Path, identifierText(d.child(1)))
+			}
+			stmt.Name = stmt.Path[len(stmt.Path)-1]
+		}
 	default:
 		shapeError(alt, "unknown USE target")
 	}
@@ -476,7 +516,8 @@ func (tc *transformContext) transformAnalyze(n tnode) ast.Stmt {
 
 // ---- EXPORT ------------------------------------------------------------
 
-// ExportStatement <- 'EXPORT' 'DATABASE' ExportSource? StringLiteral GenericCopyOptionList?
+// ExportStatement <- 'EXPORT' 'DATABASE' ExportSource? StringLiteral ExportOptions?
+// ExportOptions <- GenericCopyOptionList / SpecializedOptionList
 func (tc *transformContext) transformExport(n tnode) ast.Stmt {
 	stmt := &ast.ExportStatement{Format: "csv"}
 	stmt.SetSpan(n.span())
@@ -486,7 +527,17 @@ func (tc *transformContext) transformExport(n tnode) ast.Stmt {
 	}
 	stmt.Path = identifierText(n.child(3))
 	if opts, ok := n.child(4).opt(); ok {
-		for _, option := range tc.transformGenericOptionList(opts) {
+		var options []ast.GenericOption
+		_, alt := opts.sole().choice()
+		switch alt.name() {
+		case "GenericCopyOptionList":
+			options = tc.transformGenericOptionList(alt)
+		case "SpecializedOptionList":
+			options = tc.transformSpecializedOptionList(alt)
+		default:
+			shapeError(alt, "unknown EXPORT option list")
+		}
+		for _, option := range options {
 			if strings.EqualFold(option.Name, "format") {
 				if option.Expr != nil {
 					raise("Unsupported parameter type for FORMAT: expected e.g. FORMAT 'csv', 'parquet'")
@@ -781,7 +832,7 @@ func (tc *transformContext) transformComment(n tnode) ast.Stmt {
 			raise("Invalid column reference: %s", sqlIdentifier(stmt.Column))
 		}
 	}
-	stmt.Catalog, stmt.Schema, stmt.Name = qualifiedNameFromParts(parts)
+	stmt.Catalog, stmt.Schema, stmt.Name, stmt.Qualification = qualifiedNameFromParts(parts)
 	// CommentValue <- NullLiteral / StringLiteralValue
 	_, value := n.child(5).sole().choice()
 	if value.name() == "NullLiteral" {
@@ -793,18 +844,22 @@ func (tc *transformContext) transformComment(n tnode) ast.Stmt {
 }
 
 // qualifiedNameFromParts splits a dotted path into catalog/schema/name,
-// mirroring upstream's QualifiedName::StringToQualifiedName.
-func qualifiedNameFromParts(parts []string) (catalog, schema, name string) {
-	switch len(parts) {
-	case 1:
-		return "", "", parts[0]
-	case 2:
-		return "", parts[0], parts[1]
-	case 3:
-		return parts[0], parts[1], parts[2]
+// mirroring upstream's StringToQualifiedName (QualifiedName::FromPath):
+// the catalog leads a path of three or more, the schema is the component
+// before the name, and a path deeper than catalog.schema.name (nested
+// schemas) is also returned whole.
+func qualifiedNameFromParts(parts []string) (catalog, schema, name string, path []string) {
+	name = parts[len(parts)-1]
+	if len(parts) >= 2 {
+		schema = parts[len(parts)-2]
 	}
-	raise("Too many qualifications found - expected [catalog.schema.name] or [schema.name]")
-	return "", "", ""
+	if len(parts) >= 3 {
+		catalog = parts[0]
+	}
+	if len(parts) > 3 {
+		path = append([]string{}, parts...)
+	}
+	return catalog, schema, name, path
 }
 
 // ---- extensions --------------------------------------------------------
@@ -825,6 +880,8 @@ func (tc *transformContext) transformLoad(n tnode) ast.Stmt {
 }
 
 // fromSource maps FromSource <- FromSourceIdentifier / FromSourceString.
+// FromSourceIdentifier <- 'FROM' FromSourceName, FromSourceName <-
+// DottedName / Identifier (INSTALL x FROM carlopi.github.io).
 func fromSource(n tnode) (string, bool) {
 	_, alt := n.sole().choice()
 	return identifierText(alt.child(1)), alt.name() == "FromSourceIdentifier"
@@ -852,24 +909,34 @@ func (tc *transformContext) transformInstall(n tnode) ast.Stmt {
 }
 
 // ExtensionRepositoryStatement <- CreateExtensionRepositoryStmt /
-// DropExtensionRepositoryStmt. Port of
-// TransformCreateExtensionRepositoryStmt / TransformDropExtensionRepositoryStmt
-// (both produce a LoadStatement upstream).
+// CreateExtensionRepositoryFromHostStmt / DropExtensionRepositoryStmt.
+// Port of TransformCreateExtensionRepositoryStmt /
+// TransformCreateExtensionRepositoryFromHostStmt /
+// TransformDropExtensionRepositoryStmt (all produce a LoadStatement
+// upstream). ExtensionRepositoryName <- DottedName / ColIdOrString.
 func (tc *transformContext) transformExtensionRepository(n tnode) ast.Stmt {
 	stmt := &ast.LoadStatement{}
 	stmt.SetSpan(n.span())
 	_, alt := n.sole().choice()
 	switch alt.name() {
-	case "CreateExtensionRepositoryStmt":
+	case "CreateExtensionRepositoryStmt", "CreateExtensionRepositoryFromHostStmt":
 		// 'CREATE' OrReplace? 'EXTENSION' 'REPOSITORY' IfNotExists?
-		// ColIdOrString RepositoryPrefix RepositoryPublicKey?
+		// ExtensionRepositoryName RepositoryPrefix RepositoryPublicKey?
+		// Without a prefix (FromHost) the name is the host of the
+		// publisher, which names the prefix when the statement runs.
 		stmt.Kind = ast.LoadTypeCreateRepository
 		stmt.Repository = identifierText(alt.child(5))
-		// RepositoryPrefix <- 'WITH'? 'PREFIX' StringLiteral
-		stmt.RepositoryURL = identifierText(alt.child(6).child(2))
-		if keys, ok := alt.child(7).opt(); ok {
-			// RepositoryPublicKey <- 'USING'? 'PUBLIC' ('KEYS' / 'KEY') List(StringLiteral)
-			stmt.PublicKeys = identifierList(keys.child(3))
+		if alt.name() == "CreateExtensionRepositoryStmt" {
+			// RepositoryPrefix <- 'WITH'? 'PREFIX' StringLiteral
+			stmt.RepositoryURL = identifierText(alt.child(6).child(2))
+			if stmt.RepositoryURL == "" {
+				raise("CREATE EXTENSION REPOSITORY: the prefix cannot be empty. Leave WITH PREFIX out to " +
+					"resolve the repository from its host")
+			}
+			if keys, ok := alt.child(7).opt(); ok {
+				// RepositoryPublicKey <- 'USING'? 'PUBLIC' ('KEYS' / 'KEY') List(StringLiteral)
+				stmt.PublicKeys = identifierList(keys.child(3))
+			}
 		}
 		orReplace, ifNotExists := optMatched(alt.child(1)), optMatched(alt.child(4))
 		if orReplace && ifNotExists {
@@ -882,7 +949,7 @@ func (tc *transformContext) transformExtensionRepository(n tnode) ast.Stmt {
 			stmt.OnConflict = ast.CreateIgnore
 		}
 	case "DropExtensionRepositoryStmt":
-		// 'DROP' 'EXTENSION' 'REPOSITORY' IfExists? ColIdOrString
+		// 'DROP' 'EXTENSION' 'REPOSITORY' IfExists? ExtensionRepositoryName
 		stmt.Kind = ast.LoadTypeDropRepository
 		stmt.MissingOK = optMatched(alt.child(3))
 		stmt.Repository = identifierText(alt.child(4))
@@ -894,8 +961,9 @@ func (tc *transformContext) transformExtensionRepository(n tnode) ast.Stmt {
 
 // ExternalResourceStatement <- CreateExternalResourceStmt /
 // RegisterExternalResourceStmt / DestroyExternalResourceStmt /
-// ShowExternalResourcesStmt / AttachToExternalResource /
-// ConnectToExternalResource
+// AttachToExternalResource / ConnectToExternalResource
+// (SHOW [ALL] EXTERNAL RESOURCES is a query since v2.0.1: see
+// transformShowExternalResources)
 // (ExternalResourceKeyword <- 'EXTERNAL' 'RESOURCE')
 func (tc *transformContext) transformExternalResource(n tnode) ast.Stmt {
 	_, alt := n.sole().choice()
@@ -909,9 +977,9 @@ func (tc *transformContext) transformExternalResource(n tnode) ast.Stmt {
 	stmt.SetSpan(n.span())
 	switch alt.name() {
 	case "CreateExternalResourceStmt":
-		// 'CREATE' ExternalResourceKeyword StringLiteral AttachAlias? ExternalResourceCreationOptions?
+		// 'CREATE' ExternalResourceKeyword ExternalResourceType AttachAlias? ExternalResourceCreationOptions?
 		stmt.Operation = ast.ExternalResourceCreate
-		stmt.Type = identifierText(alt.child(2))
+		stmt.Type = externalResourceType(alt.child(2))
 		if alias, ok := alt.child(3).opt(); ok {
 			stmt.Name = identifierText(alias.child(1))
 		}
@@ -919,9 +987,9 @@ func (tc *transformContext) transformExternalResource(n tnode) ast.Stmt {
 			stmt.Options = tc.collectGenericOptions(opts)
 		}
 	case "RegisterExternalResourceStmt":
-		// 'REGISTER' ExternalResourceKeyword StringLiteral AttachAlias? 'FROM' Expression
+		// 'REGISTER' ExternalResourceKeyword ExternalResourceType AttachAlias? 'FROM' Expression
 		stmt.Operation = ast.ExternalResourceRegister
-		stmt.Type = identifierText(alt.child(2))
+		stmt.Type = externalResourceType(alt.child(2))
 		if alias, ok := alt.child(3).opt(); ok {
 			stmt.Name = identifierText(alias.child(1))
 		}
@@ -930,14 +998,23 @@ func (tc *transformContext) transformExternalResource(n tnode) ast.Stmt {
 		// 'DESTROY' ExternalResourceKeyword ColId
 		stmt.Operation = ast.ExternalResourceDestroy
 		stmt.Name = identifierText(alt.child(2))
-	case "ShowExternalResourcesStmt":
-		// 'SHOW' ShowAllModifier? 'EXTERNAL' 'RESOURCES'
-		stmt.Operation = ast.ExternalResourceShow
-		_, stmt.All = alt.child(1).opt()
 	default:
 		shapeError(alt, "unknown external resource statement")
 	}
 	return stmt
+}
+
+// externalResourceType maps ExternalResourceType <- StringLiteral /
+// ExternalResourceTypeName. A quoted type is taken as written; a bare
+// one (ExternalResourceTypeName <- BareName, BareName <- DottedName /
+// ColId: aws.s3tables.bucket) is folded to lowercase
+// (TransformExternalResourceTypeName).
+func externalResourceType(n tnode) string {
+	_, alt := n.sole().choice()
+	if alt.name() == "ExternalResourceTypeName" {
+		return strings.ToLower(identifierText(alt.sole()))
+	}
+	return identifierText(alt)
 }
 
 // collectGenericOptions ports CollectGenericOptions over
@@ -967,8 +1044,8 @@ func (tc *transformContext) transformExternalResourceSource(n tnode) *ast.Extern
 	_, alt := n.sole().choice()
 	switch alt.name() {
 	case "ExternalResourceCreateClause":
-		// 'NEW' 'TEMPORARY' ExternalResourceKeyword StringLiteral ExternalResourceCreationOptions?
-		src.Provider = identifierText(alt.child(3))
+		// 'NEW' 'TEMPORARY' ExternalResourceKeyword ExternalResourceType ExternalResourceCreationOptions?
+		src.Provider = externalResourceType(alt.child(3))
 		if opts, ok := alt.child(4).opt(); ok {
 			src.Params = tc.collectGenericOptions(opts)
 		}

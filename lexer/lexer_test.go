@@ -217,10 +217,26 @@ func TestNumbers(t *testing.T) {
 		{token.Operator, "+", 1},
 		{token.Number, "5", 2},
 	})
-	// ".e100" is not a number: no digit before the marker
+	// ".e100" is not a number: '.' starts a number only before a digit
+	// (since v2.0.1; it is otherwise its own operator token)
 	check(t, ".e100", []tok{
-		{token.Number, ".", 0},
+		{token.Operator, ".", 0},
 		{token.Identifier, "e100", 1},
+	})
+	// the qualifier dot is an operator token, not a number
+	check(t, "t.a", []tok{
+		{token.Identifier, "t", 0},
+		{token.Operator, ".", 1},
+		{token.Identifier, "a", 2},
+	})
+	check(t, "t.*", []tok{
+		{token.Identifier, "t", 0},
+		{token.Operator, ".", 1},
+		{token.Operator, "*", 2},
+	})
+	check(t, "x.5", []tok{
+		{token.Identifier, "x", 0},
+		{token.Number, ".5", 1},
 	})
 }
 

@@ -467,7 +467,8 @@ func (tc *transformContext) transformForeignKey(n tnode, columns []string) *ast.
 	c.SetSpan(n.span())
 	ref := &ast.BaseTableRef{}
 	tc.fillBaseTableName(ref, n.child(1))
-	c.Table = ast.QualifiedName{Catalog: ref.CatalogName, Schema: ref.SchemaName, Name: ref.TableName}
+	// the full (possibly nested) path is kept (referenced_table upstream)
+	c.Table = ast.QualifiedName{Catalog: ref.CatalogName, Schema: ref.SchemaName, Qualification: ref.Qualification, Name: ref.TableName}
 	if cols, ok := n.child(2).opt(); ok {
 		c.ReferencedColumns = identifierList(cols.parens().sole())
 	}
@@ -643,8 +644,8 @@ func (tc *transformContext) transformCreateView(n tnode) ast.CreateInfo {
 	return info
 }
 
-// CreateIndexStmt <- UniqueIndex? 'INDEX' IfNotExists? IndexName? 'ON'
-// BaseTableName IndexType? Parens(List(IndexElement)) WithList?
+// CreateIndexStmt <- UniqueIndex? 'INDEX' IndexConcurrently? IfNotExists?
+// IndexName? 'ON' BaseTableName IndexType? Parens(List(IndexElement)) WithList?
 // WhereClause?
 // Without a USING clause, unqualified column elements are qualified with
 // the table name (TransformCreateIndexStmt).
@@ -654,18 +655,20 @@ func (tc *transformContext) transformCreateIndex(n tnode) ast.CreateInfo {
 	if _, ok := n.child(0).opt(); ok {
 		info.Unique = true
 	}
-	applyIfNotExists(&info.CreateInfoBase, n.child(2))
-	if name, ok := n.child(3).opt(); ok {
+	// IndexConcurrently <- 'CONCURRENTLY': accepted and ignored upstream
+	info.Concurrently = optMatched(n.child(2))
+	applyIfNotExists(&info.CreateInfoBase, n.child(3))
+	if name, ok := n.child(4).opt(); ok {
 		info.Name = identifierText(name)
 	}
 	ref := &ast.BaseTableRef{}
-	tc.fillBaseTableName(ref, n.child(5))
+	tc.fillBaseTableName(ref, n.child(6))
 	info.Table = ast.QualifiedName{Catalog: ref.CatalogName, Schema: ref.SchemaName, Name: ref.TableName}
-	idxType, hasIndexType := n.child(6).opt()
+	idxType, hasIndexType := n.child(7).opt()
 	if hasIndexType {
 		info.IndexType = identifierText(idxType.child(1))
 	}
-	for _, e := range n.child(7).parens().listElems() {
+	for _, e := range n.child(8).parens().listElems() {
 		// IndexElement <- Expression DescOrAsc? NullsFirstOrLast?
 		expr := tc.transformExpression(e.child(0))
 		if col, ok := expr.(*ast.ColumnRefExpression); ok && !hasIndexType && len(col.ColumnNames) == 1 {
@@ -679,10 +682,10 @@ func (tc *transformContext) transformCreateIndex(n tnode) ast.CreateInfo {
 			NullOrder: nullOrderOf(e.child(2)),
 		})
 	}
-	if wl, ok := n.child(8).opt(); ok {
+	if wl, ok := n.child(9).opt(); ok {
 		info.Options = tc.transformWithList(wl)
 	}
-	if wc, ok := n.child(9).opt(); ok {
+	if wc, ok := n.child(10).opt(); ok {
 		info.Where = tc.transformExpression(wc.child(1))
 	}
 	return info
@@ -1104,19 +1107,18 @@ func optMatched(n tnode) bool {
 }
 
 func (tc *transformContext) qualifiedSequenceName(n tnode) ast.QualifiedName {
-	// QualifiedSequenceName <- CatalogQualification? SchemaQualification? SequenceName
-	q := ast.QualifiedName{}
+	// QualifiedSequenceName <- CatalogQualification? SchemaQualification* SequenceName
+	// The grammar greedily fills the catalog qualifier first; upstream
+	// stores the qualifiers as a plain schema path, so a lone qualifier
+	// is the schema.
+	var quals []string
 	if cq, ok := n.child(0).opt(); ok {
-		q.Catalog = identifierText(cq.child(0))
+		quals = append(quals, identifierText(cq.child(0)))
 	}
-	if sq, ok := n.child(1).opt(); ok {
-		q.Schema = identifierText(sq.child(0))
+	for _, sq := range n.child(1).repeat() {
+		quals = append(quals, identifierText(sq.child(0)))
 	}
-	if q.Catalog != "" && q.Schema == "" {
-		q.Catalog, q.Schema = "", q.Catalog
-	}
-	q.Name = identifierText(n.child(2))
-	return q
+	return qualifiedNameOf(quals, identifierText(n.child(2)))
 }
 
 // transformRenameAlter maps RenameAlter ('RENAME' 'TO' ColIdOrString).
@@ -1494,14 +1496,8 @@ func (tc *transformContext) transformDrop(n tnode) ast.Stmt {
 // three-part name: like QualifiedName, the schema is the component
 // before the name and the catalog leads a path of three or more.
 func qualifiedTableFunctionName(n tnode) ast.QualifiedName {
-	var path []string
-	if cq, ok := n.child(0).opt(); ok {
-		path = append(path, identifierText(cq.child(0)))
-	}
-	for _, sq := range n.child(1).repeat() {
-		path = append(path, identifierText(sq.child(0)))
-	}
-	q := ast.QualifiedName{Name: identifierText(n.child(2))}
+	path, name := qualifiedTableFunctionParts(n)
+	q := ast.QualifiedName{Name: identifierText(name)}
 	if len(path) >= 1 {
 		q.Schema = path[len(path)-1]
 	}
@@ -1516,11 +1512,12 @@ func (tc *transformContext) qualifiedIndexName(n tnode) ast.QualifiedName {
 	_, alt := n.sole().choice()
 	switch alt.name() {
 	case "CatalogReservedSchemaIndex":
-		return ast.QualifiedName{
-			Catalog: identifierText(alt.child(0).child(0)),
-			Schema:  identifierText(alt.child(1).child(0)),
-			Name:    identifierText(alt.child(2)),
+		// CatalogQualification ReservedSchemaQualification+ ReservedIndexName
+		quals := []string{identifierText(alt.child(0).child(0))}
+		for _, sq := range alt.child(1).repeat() {
+			quals = append(quals, identifierText(sq.child(0)))
 		}
+		return qualifiedNameOf(quals, identifierText(alt.child(2)))
 	case "SchemaReservedIndex":
 		return ast.QualifiedName{
 			Schema: identifierText(alt.child(0).child(0)),

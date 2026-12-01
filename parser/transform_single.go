@@ -289,9 +289,10 @@ func hexToBlob(s string) (string, bool) {
 }
 
 // integerTypeFor picks the narrowest DuckDB integer class upstream uses
-// for integer literals.
+// for integer literals. Since v2.0.1 the magnitude of INT32_MIN does not
+// fit an INTEGER, so -2147483648 is typed BIGINT (NumberToValue).
 func integerTypeFor(v int64) string {
-	if v >= math.MinInt32 && v <= math.MaxInt32 {
+	if v > math.MinInt32 && v <= math.MaxInt32 {
 		return "INTEGER"
 	}
 	return "BIGINT"
@@ -645,7 +646,7 @@ func (tc *transformContext) transformStar(n tnode) ast.Expr {
 		}
 		for _, r := range star.ReplaceList {
 			if inExclude([]string{r.Key}) {
-				raise("Column \"%s\" cannot occur in both EXCLUDE and REPLACE list", quoteIdent(r.Key))
+				raise("Column %s cannot occur in both EXCLUDE and REPLACE list", quoteIdent(r.Key))
 			}
 		}
 	}
